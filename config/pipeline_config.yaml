@@ -1,0 +1,143 @@
+# =====================================================================
+# COBOL Refactoring & Modernization Dataset Synthesis Pipeline
+# =====================================================================
+seed: 20261116
+
+paths:
+  raw_dir: data/raw_cobolcodebench
+  processed_dir: data/processed
+  quarantine_dir: data/processed/_quarantine
+  cache_dir: data/cache
+  work_dir: .sandbox_work          # ephemeral per-task Docker workspaces (bind-mounted)
+  reports_dir: data/reports
+
+# ---------------------------------------------------------------------
+# Stage 0: leak-free upfront split (BEFORE any LLM expansion)
+# ---------------------------------------------------------------------
+split:
+  ratios: {train: 0.70, val: 0.15, test: 0.15}
+  counts: {train: 32, val: 7, test: 7}    # exact counts for 46 seeds (overrides ratios)
+  stratify_by: [cc_bucket, io_type]
+  cc_buckets: 3                           # tertiles of baseline McCabe CC
+  min_stratum_size: 3                     # smaller strata are merged into a catch-all
+
+# ---------------------------------------------------------------------
+# LLM endpoints
+# ---------------------------------------------------------------------
+llm:
+  provider: gemini          # gemini | openai | offline
+  cache: true               # disk cache keyed by (provider, model, prompt, temperature, sample_idx)
+  max_retries: 4
+  retry_backoff_s: 4
+  request_timeout_s: 300
+  gemini:
+    model: gemini-4-hydrogen
+    api_key_env: GEMINI_API_KEY
+    thinking_level: medium
+    max_output_tokens: 32768
+  openai:                   # any OpenAI-compatible endpoint (DeepSeek, vLLM, Ollama, ...)
+    model: deepseek-flash
+    base_url: https://api.deepseek.com
+    api_key_env: DEEPSEEK_API_KEY
+    max_output_tokens: 32768
+  temperatures:
+    evolve: 0.9
+    reference: 0.2
+    fixtures: 0.7
+    cobol: 0.2
+    repair: 0.2
+    rot: 0.6
+  # Per-task model routing to spread cost across Gemini & DeepSeek.
+  models_by_purpose:
+    fixtures:  {provider: openai, model: deepseek-flash}
+    evolve:    {provider: openai, model: deepseek-flash}
+    reference: {provider: openai, model: deepseek-flash}
+    cobol:     gemini-4-hydrogen
+    repair:    gemini-4-hydrogen
+    rot:       gemini-4-hydrogen
+
+# ---------------------------------------------------------------------
+# Stage 1: Evol-Instruct
+# ---------------------------------------------------------------------
+evolve:
+  include_seed_variant: true        # keep the original task as variant v00_seed
+  breadth_per_seed: {train: 3, val: 2, test: 2}   # new domain / schema, same skill
+  depth_per_seed:   {train: 3, val: 2, test: 2}   # added constraints / edge cases
+  depth_chain_length: 1             # depth evolutions applied on top of breadth outputs too (0 = off)
+  max_fields_per_record: 12
+  max_record_width: 200
+
+# ---------------------------------------------------------------------
+# Stage 2: ACT (reference.py + fixtures + clean.cbl, Docker-verified)
+# ---------------------------------------------------------------------
+act:
+  n_llm_fixtures: 6
+  n_fuzz_fixtures: 10               # grammar-respecting mutation fuzzing from record layouts
+  min_valid_fixtures: 6
+  reference_votes: 2                # independent reference implementations that must agree
+  max_cobol_attempts: 4             # 1 generation + up to 3 repair rounds
+  max_reference_attempts: 2
+  compare_stdout: true
+  clean_gates:
+    max_goto: 0
+    max_perform_thru: 0
+    max_cyclomatic: 40
+    require_line_sequential: true
+
+# ---------------------------------------------------------------------
+# Stage 3: Spec2COBOLRot Phase 2 (iterative smell injection)
+# ---------------------------------------------------------------------
+rot:
+  max_steps: 40                     # attempted mutations per sample
+  max_failures_per_transform: 3
+  use_llm_transforms: true          # ignored when llm.provider == offline
+  transform_weights:
+    rename_cryptic: 1.0
+    dead_storage: 1.0
+    perform_thru_exit: 1.5
+    goto_exit: 1.5
+    dead_branch: 1.0
+    clone_paragraph: 0.8
+    strip_comments: 0.5
+    magic_literal_display: 0.6
+    llm_goto_spaghetti: 1.2
+    llm_monolith_merge: 0.8
+  targets:                          # all must hold for rotten.cbl to be accepted
+    min_accepted_mutations: 4
+    min_distinct_transforms: 3
+    min_goto: 2
+    min_perform_thru: 1
+    min_dead_vars: 2
+    min_cc_delta: 2
+    min_cognitive_delta: 3
+
+# ---------------------------------------------------------------------
+# Deduplication (cross-split leakage filter)
+# ---------------------------------------------------------------------
+dedup:
+  num_perm: 128
+  lsh_bands: 32
+  shingle_k: 5
+  lexical_threshold: 0.80           # Jaccard on raw COBOL token shingles
+  structural_threshold: 0.90        # Jaccard on identifier/literal-abstracted shingles
+  spec_threshold: 0.75              # Jaccard on spec word shingles
+  drop_from: train                  # on cross-split collision, drop the train-side sample (keeps eval pristine)
+  intra_split: true                 # also remove near-duplicates inside a split
+
+# ---------------------------------------------------------------------
+# Docker sandbox
+# ---------------------------------------------------------------------
+docker:
+  image: cobol-eval-sandbox
+  dockerfile_dir: docker
+  timeout_s: 10                     # per program execution (coreutils `timeout 10s`)
+  container_timeout_s: 600          # hard wall-clock cap per container
+  cpus: "1.0"
+  memory: 512m
+  pids_limit: 128
+  network: none
+  cobc_flags: ["-x", "-std=default", "-Wno-dialect"]
+  keep_workspaces: false
+
+runtime:
+  workers: 8                        # parallel tasks (each owns its own container)
