@@ -1,0 +1,218 @@
+# =====================================================================
+# PYTHON-FIRST variant (run_python_first.py): Python -> clean COBOL -> rotten COBOL,
+# exported as clean COBOL -> Python pairs for the stage-2 LoRA.
+# Separate data folders, so the original CobolCodeBench dataset is untouched.
+# =====================================================================
+seed: 20261116
+
+paths:
+  raw_dir: data/raw_python_first            # generated seed specs
+  processed_dir: data/processed_python_first
+  quarantine_dir: data/processed_python_first/_quarantine
+  cache_dir: data/cache                     # shared LLM cache (keys include the prompt, no clashes)
+  work_dir: .sandbox_work
+  reports_dir: data/reports_python_first
+  export_dir: data/releases/python_first_translate
+
+# ---------------------------------------------------------------------
+# Stage 0: leak-free upfront split (BEFORE any LLM expansion)
+# ---------------------------------------------------------------------
+split:
+  ratios: {train: 0.70, val: 0.15, test: 0.15}
+  counts: null                            # use the ratios (seed count comes from pyseed.n_seeds)
+  stratify_by: [cc_bucket, io_type]
+  cc_buckets: 3                           # tertiles of baseline McCabe CC
+  min_stratum_size: 3                     # smaller strata are merged into a catch-all
+
+# ---------------------------------------------------------------------
+# LLM endpoints
+# ---------------------------------------------------------------------
+llm:
+  provider: openai          # gemini | openai | offline   ("openai" = DeepSeek through its OpenAI-style API)
+  cache: true               # disk cache keyed by (provider, model, prompt, temperature, sample_idx)
+  max_retries: 4
+  retry_backoff_s: 4
+  request_timeout_s: 300
+  gemini:
+    model: gemini-4-hydrogen
+    api_key_env: GEMINI_API_KEY
+    thinking_level: medium
+    max_output_tokens: 32768
+  openai:                   # any OpenAI-compatible endpoint (DeepSeek, vLLM, Ollama, ...)
+    model: deepseek-flash
+    base_url: https://api.deepseek.com
+    api_key_env: DEEPSEEK_API_KEY
+    max_output_tokens: 32768
+    # DeepSeek thinks before answering (on by default, effort "high"). The thinking is slow, is billed as output
+    # and seems to share max_output_tokens with the answer (answers were cut off at ~4-5k characters).
+    thinking: enabled         # enabled | disabled   (was: not sent = DeepSeek's default, enabled)
+    reasoning_effort: low     # low | high | max     (was: not sent = DeepSeek's default, high)
+  temperatures:
+    evolve: 0.9
+    reference: 0.2
+    fixtures: 0.7
+    cobol: 0.2
+    repair: 0.2
+    rot: 0.6
+    python_ref: 0.3
+    python_ref_alt: 0.3
+    cobol_from_py: 0.2
+  # Which AI does which step. DeepSeek only (Gemini's free tier allows ~20 requests a day, far too few).
+  # Two DIFFERENT DeepSeek models write the two Python versions, so a misread spec is still caught.
+  # Prices (per 1M tokens, input/output, off-peak = half): deepseek-v4-pro 0.66/1.98, deepseek-flash 0.15/0.60.
+  models_by_purpose:
+    python_ref:     {provider: openai, model: deepseek-v4-pro}   # Python version 1 = the training answer
+    python_ref_alt: {provider: openai, model: deepseek-flash}    # Python version 2 (only used to check v1)
+    cobol_from_py:  {provider: openai, model: deepseek-v4-pro}   # COBOL from the Python
+    repair:         {provider: openai, model: deepseek-v4-pro}   # fixing COBOL that failed a test
+    fixtures:       {provider: openai, model: deepseek-flash, thinking: disabled}   # simple jobs: no thinking needed
+    evolve:         {provider: openai, model: deepseek-flash, thinking: disabled}
+    reference:      {provider: openai, model: deepseek-flash, thinking: disabled}
+    cobol:          {provider: openai, model: deepseek-flash, thinking: disabled}
+    rot:            {provider: openai, model: deepseek-flash, thinking: disabled}
+  # Cheapest: deepseek-flash for cobol_from_py and repair too (more failed tries, lower price per try).
+  # With paid Gemini (billing on): python_ref / cobol_from_py / repair: gemini-4-hydrogen  (~5-10x the cost)
+
+# ---------------------------------------------------------------------
+# Stage P0: seed specifications from a taxonomy (instead of CobolCodeBench)
+# ---------------------------------------------------------------------
+pyseed:
+  n_seeds: 450                      # descriptions written by --stage seeds (all go into splits.json)
+  use_first: 300                    # only these many seeds are expanded and verified (new; was: all 450).
+                                    #   ~10.5 specs per seed x ~55% that pass = ~5.5 pairs per seed
+                                    #   220 seeds = ~1,200 pairs (~70% train / 15% val / 15% test).
+                                    #   Too few at the end? raise it and run evolve + act again: finished work is kept.
+                                    #   0 = use all seeds
+  skills:
+    - control-break totals on a sorted key (subtotals per group + grand total)
+    - two-file match-merge of a sorted master and sorted transactions (add / change / delete)
+    - table lookup from a small reference file loaded into memory, with not-found handling
+    - record validation with reject routing and reason codes
+    - running aggregates (count, sum, min, max, average with stated rounding)
+    - tiered rate / bracket calculation (commission, tax, discount tiers)
+    - interest, fee or amortisation calculation with explicit rounding per step
+    - multi-condition classification into categories with per-category counts
+    - fixed-width report formatting with headers, detail lines and a trailer record
+    - deduplication of keys (first wins) with duplicate counts
+  io_types: [single_transform, fan_out, multi_input]
+  domains: [retail banking, credit cards, insurance claims, insurance premiums, payroll, pensions,
+            inventory and warehousing, retail sales, wholesale distribution, utilities billing,
+            telecom billing, logistics and shipping, airline loyalty, hotel reservations, tax filing,
+            government benefits, healthcare claims, school fees, property rentals, manufacturing costing]
+
+# ---------------------------------------------------------------------
+# Stage 1: Evol-Instruct
+# ---------------------------------------------------------------------
+evolve:
+  include_seed_variant: true        # keep the original task as variant v00_seed
+  breadth_per_seed: {train: 4, val: 2, test: 2}   # new domain / schema, same skill (was 3 for train)
+  depth_per_seed:   {train: 3, val: 2, test: 2}   # added constraints / edge cases
+  depth_chain_length: 1             # depth evolutions applied on top of breadth outputs too (0 = off)
+  max_fields_per_record: 12
+  max_record_width: 200
+
+# ---------------------------------------------------------------------
+# Stage 2: ACT (reference.py + fixtures + clean.cbl, Docker-verified)
+# ---------------------------------------------------------------------
+act:
+  n_llm_fixtures: 6
+  n_fuzz_fixtures: 10               # grammar-respecting mutation fuzzing from record layouts
+  min_valid_fixtures: 6
+  reference_votes: 2                # independent reference implementations that must agree
+  max_cobol_attempts: 6             # 1 generation + up to 5 repairs (was: 4; many passed only on attempt 3-4)
+  max_reference_attempts: 2
+  compare_stdout: true
+  clean_gates:
+    max_goto: 0
+    max_perform_thru: 0
+    max_cyclomatic: 120             # whole program (was: 40 - too low for these bigger specs; rejected COBOL that passed every test)
+    max_paragraph_cyclomatic: 25    # new: each paragraph stays small and simple instead
+    require_line_sequential: true
+
+# ---------------------------------------------------------------------
+# Stage P2: Python-first ACT (references -> votes -> mutation testing -> clean COBOL)
+# ---------------------------------------------------------------------
+act_py:
+  reference_votes: 2                # independent Python implementations that must agree on every kept case
+  reference_purposes: [python_ref, python_ref_alt]   # route to two DIFFERENT models (llm.models_by_purpose)
+  max_reference_attempts: 2         # regeneration rounds with style / disagreement feedback (now shows real examples of the differences)
+  fixtures_as_values: true          # the AI picks field VALUES, code lays out the fixed-width lines (new;
+                                    # was: the AI typed the lines and shifted columns). false = old method
+  vote_stdout: numbers              # numbers: the two Python versions must print the same NUMBERS on the console
+                                    # (wording may differ; output files must still match exactly). exact: whole
+                                    # console text must match (was: exact - rejected most programs over wording)
+  repair_max_program_chars: 60000   # COBOL repair shows the closest attempt so far in full (was: last attempt, cut at 9000 chars)
+  n_mutants: 12                     # ACT 2.1.3 mutation testing of reference.py
+  mutant_case_batch: 4
+  min_mutation_score: 0.6           # below: ask for targeted fixtures (max_fixture_rounds times)
+  max_fixture_rounds: 1
+  n_targeted_fixtures: 4
+  reject_below_mutation_score: 0.0  # e.g. 0.4 to drop samples whose tests stay weak
+  style:                            # hard gates on reference.py (the training TARGET)
+    min_functions: 3
+    max_function_lines: 60
+    max_line_length: 100
+
+# ---------------------------------------------------------------------
+# Stage 3: Spec2COBOLRot Phase 2 (iterative smell injection)
+# ---------------------------------------------------------------------
+rot:
+  max_steps: 40                     # attempted mutations per sample
+  max_failures_per_transform: 3
+  use_llm_transforms: false         # ignored when llm.provider == offline. false = rot without AI calls
+                                    # (free; the deterministic smell injections still run)
+  transform_weights:
+    rename_cryptic: 1.0
+    dead_storage: 1.0
+    perform_thru_exit: 1.5
+    goto_exit: 1.5
+    dead_branch: 1.0
+    clone_paragraph: 0.8
+    strip_comments: 0.5
+    magic_literal_display: 0.6
+    llm_goto_spaghetti: 1.2
+    llm_monolith_merge: 0.8
+  keep_sample_if_rot_fails: true    # python-first: a sample whose rot misses the targets keeps its clean
+                                    # COBOL -> Python pair (only rotten.cbl is missing), instead of quarantine
+  targets:                          # all must hold for rotten.cbl to be accepted
+    min_accepted_mutations: 4
+    min_distinct_transforms: 3
+    min_goto: 2
+    min_perform_thru: 1
+    min_dead_vars: 2
+    min_cc_delta: 2
+    min_cognitive_delta: 3
+
+# ---------------------------------------------------------------------
+# Deduplication (cross-split leakage filter)
+# ---------------------------------------------------------------------
+dedup:
+  num_perm: 128
+  lsh_bands: 32
+  shingle_k: 5
+  lexical_threshold: 0.80           # Jaccard on raw COBOL token shingles
+  structural_threshold: 0.90        # Jaccard on identifier/literal-abstracted shingles
+  spec_threshold: 0.75              # Jaccard on spec word shingles
+  python_threshold: 0.80            # crosscheck vs the existing dataset: Jaccard on Python token shingles
+  drop_from: train                  # on cross-split collision, drop the train-side sample (keeps eval pristine)
+  intra_split: true                 # also remove near-duplicates inside a split
+
+# ---------------------------------------------------------------------
+# Docker sandbox
+# ---------------------------------------------------------------------
+docker:
+  image: cobol-eval-sandbox
+  dockerfile_dir: docker
+  timeout_s: 10                     # per program execution (coreutils `timeout 10s`)
+  container_timeout_s: 600          # hard wall-clock cap per container
+  cpus: "1.0"
+  memory: 512m
+  max_concurrent_containers: 6      # programs compiled/run at once (about half your CPU cores)
+  pids_limit: 128
+  network: none
+  cobc_flags: ["-x", "-std=default", "-Wno-dialect"]
+  keep_workspaces: false
+
+runtime:
+  workers: 24                       # tasks at once; mostly waiting for the APIs, so more than CPU cores is fine.
+                                    # Lower it if the APIs answer "429 / rate limit" a lot.

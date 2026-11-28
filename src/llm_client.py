@@ -106,7 +106,7 @@ class LLMClient:
                     self.stats["calls"] += 1
                     mk = f"{provider}:{model}"
                     self.stats["by_model"][mk] = self.stats["by_model"].get(mk, 0) + 1
-                text = self._call(provider, model, prompt, system, temp)
+                text = self._call(provider, model, prompt, system, temp, purpose)
                 if not text or not text.strip():
                     raise RuntimeError("empty LLM response")
                 if self.use_cache:
@@ -117,6 +117,16 @@ class LLMClient:
             except LLMUnavailable:
                 raise
             except Exception as e:  # noqa: BLE001 - provider SDKs raise many types
+                msg = str(e)
+                if any(t in msg for t in ("Insufficient Balance", "Error code: 402", "Error code: 401",
+                                          "Authentication Fails", "API key not valid", "PERMISSION_DENIED",
+                                          "requests per day", "PerDay", "per day")):
+                    pcfg = self.lc.get(provider, {}) or {}
+                    key = os.environ.get(pcfg.get("api_key_env", ""), "")
+                    raise LLMUnavailable(
+                        f"{provider}:{model} refused the key ending in ...{key[-4:] or '????'}: {msg[:160]}. "
+                        "Retrying will not help: check that this key belongs to the account that has the "
+                        "balance, or (daily limit) switch this step to another model in the config.") from None
                 last_err = e
                 with self._lock:
                     self.stats["errors"] += 1
@@ -127,11 +137,12 @@ class LLMClient:
         raise RuntimeError(f"LLM call failed after {self.max_retries} attempts: {last_err}")
 
     # ---------------------------------------------------------- providers
-    def _call(self, provider: str, model: str, prompt: str, system: str, temp: float) -> str:
+    def _call(self, provider: str, model: str, prompt: str, system: str, temp: float,
+              purpose: str = "default") -> str:
         if provider == "gemini":
             return self._call_gemini(model, prompt, system, temp)
         if provider == "openai":
-            return self._call_openai(model, prompt, system, temp)
+            return self._call_openai(model, prompt, system, temp, purpose)
         raise LLMUnavailable(provider)
 
     def _call_gemini(self, model: str, prompt: str, system: str, temp: float) -> str:
@@ -153,7 +164,22 @@ class LLMClient:
         interaction = client.interactions.create(**kwargs)
         return interaction.output_text or ""
 
-    def _call_openai(self, model: str, prompt: str, system: str, temp: float) -> str:
+    def _thinking(self, purpose: str) -> dict:
+        """DeepSeek thinking settings: llm.openai.thinking / reasoning_effort, overridable per purpose in
+        models_by_purpose. Only sent when set (other OpenAI-style servers, e.g. vLLM, may reject them)."""
+        pcfg = self.lc.get("openai", {}) or {}
+        over = self.models_by_purpose.get(purpose)
+        over = over if isinstance(over, dict) else {}
+        thinking = over.get("thinking", pcfg.get("thinking"))
+        effort = over.get("reasoning_effort", pcfg.get("reasoning_effort"))
+        extra = {}
+        if thinking:
+            extra["thinking"] = {"type": str(thinking)}
+        if effort and str(thinking) != "disabled":
+            extra["reasoning_effort"] = str(effort)
+        return extra
+
+    def _call_openai(self, model: str, prompt: str, system: str, temp: float, purpose: str = "default") -> str:
         from openai import OpenAI
 
         pcfg = self.lc.get("openai", {}) or {}
@@ -170,8 +196,16 @@ class LLMClient:
                [{"role": "user", "content": prompt}]
         resp = client.chat.completions.create(
             model=model, messages=msgs, temperature=temp,
-            max_tokens=int(pcfg.get("max_output_tokens", 16384)))
-        return resp.choices[0].message.content or ""
+            max_tokens=int(pcfg.get("max_output_tokens", 16384)),
+            **({"extra_body": extra} if (extra := self._thinking(purpose)) else {}))
+        choice = resp.choices[0]
+        text = choice.message.content or ""
+        if choice.finish_reason == "length":
+            log.warning("%s: answer cut off at max_output_tokens (%d characters kept); raise "
+                        "llm.openai.max_output_tokens if this happens often", model, len(text))
+        elif not text.strip():
+            log.warning("%s: empty answer (finish_reason=%s)", model, choice.finish_reason)
+        return text
 
 
 _SINGLETON: LLMClient | None = None
