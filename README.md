@@ -49,67 +49,71 @@ pytest -v tests/test_pipeline.py
 ## Python-first variant (for the stage-2 Python model)
 
 The pipeline above writes COBOL first and translates it into Python, so the Python ends up looking like COBOL.
-`run_python_first.py` does it the other way round: it writes good Python first, then the COBOL from it,
-then the messy "legacy" COBOL. The training files pair **clean COBOL (question) -> Python (answer)**.
+`run_python_first.py` does it the other way round: an AI writes good, business-style Python first, then the
+COBOL from that Python. Every pair is checked by actually running both programs. The training files pair
+**clean COBOL (question) -> Python (answer)**, with the exact prompt the CoCoPy app sends in stage 2.
 
-What each step does:
+Settings: `config/python_first.yaml`. The original dataset and its folders are not touched.
+
+### What each step does
 
 | Step | Command | What happens |
 |---|---|---|
-| 1 | `--stage seeds` | Writes ~450 short program descriptions (business topic x type of task) and puts each one in train, val or test. **Run once, by one person.** Only the first `use_first` (220, about 1,200 pairs) go through the next steps; raise it in the config if you need more. |
-| 2 | `--stage evolve` | Makes ~10 new descriptions from each one (other business topics, extra rules). |
-| 3 | `--stage act` | For each description: two AIs each write the Python; test inputs are kept only where both give the same result; the tests are checked by breaking the Python on purpose and seeing if a test notices; then the COBOL is written and must give exactly the same results as the Python. |
-| (if needed) | `--stage retry`, then `--stage act` again | Puts the programs step 3 rejected (`_quarantine/act`) back in the queue, e.g. after an update to the pipeline. |
-| (optional) | `--stage rot --splits test` | Makes a messy "legacy" version of the test programs, only needed to test the full app (legacy COBOL -> stage 1 -> stage 2) on them. **Not needed for the LoRA**, and not part of `--stage all`. Set `use_llm_transforms: false` in the config so it costs nothing. |
+| 1 | `--stage seeds` | Writes ~450 short program descriptions (20 business topics x 10 kinds of batch task x 3 file shapes) and puts each one in train, val or test. **Run once, by one person.** Only the first `use_first` in the config (now **300**) go through the next steps. |
+| 2 | `--stage evolve` | Makes up to ~12 new descriptions from each one (other business topics, extra rules). |
+| 3 | `--stage act` | The long one. For each description: test inputs are made; two different AIs each write the Python; it is kept only if both give the same results; the tests are checked by breaking the Python on purpose; then the COBOL is written and must give exactly the same results as the Python (up to 6 tries). |
+| (if needed) | `--stage retry`, then `--stage act` again | Puts the programs step 3 rejected back in the queue (e.g. after an update to the pipeline). |
+| 4 | `--stage rot --splits test` | Makes a messy "legacy" version of the **test** programs. Not used for training, but `evaluate_results.py` and full-app tests (legacy COBOL -> stage 1 -> stage 2) need it. Free (no AI calls). |
 | 5 | `--stage dedup` | Removes near-copies. |
-| 6 | `--stage crosscheck --old-dataset old/train.jsonl old/val.jsonl old/test.jsonl` | Removes anything too similar to our existing dataset, so neither model has seen its own test programs. |
-| 7 | `--stage export` | Writes `data/releases/python_first_translate/train.jsonl`, `val.jsonl`, `test.jsonl` (+ `eval/` folders). |
+| 6 | `--stage crosscheck --old-dataset old/train.jsonl old/val.jsonl old/test.jsonl` | Removes anything too similar to our existing dataset, so no model is tested on programs it has seen. |
+| 7 | `--stage export` | Writes `train.jsonl`, `val.jsonl`, `test.jsonl` and `eval/` folders (see "What you get"). |
 
-Settings: `config/python_first.yaml`. The original dataset and its folders are not touched.
+Rough numbers: about 5 verified pairs per seed, so 300 seeds give roughly 1,200-1,600 pairs. Too few at the end?
+Raise `use_first`, run `evolve` and `act` again (finished work is kept), then steps 4-7 again.
 
 ### Setup (everyone who runs it)
 
 1. Install Docker Desktop and start it. Then, in this folder: `docker build -t cobol-eval-sandbox docker/`
-2. `pip install pyyaml datasets google-genai openai pytest`
-3. Create a file called `.env` in this folder with your own keys (never share or upload it):
+2. `pip install pyyaml datasets openai pytest`
+3. Create a file called `.env` in this folder with **your own** DeepSeek key (never share or upload it;
+   `.env` is already in `.gitignore`):
    ```
-   GEMINI_API_KEY=...
-   DEEPSEEK_API_KEY=...
+   DEEPSEEK_API_KEY=sk-...
    ```
+   This key wins over a key set with `setx` for the CoCoPy app. At start the pipeline prints
+   `DEEPSEEK_API_KEY: key ending in ...abcd` - check that it is the account you want to pay.
+   (Gemini is not used any more: its free tier allows only ~20 requests a day.)
 4. Everyone must use the **same version of this code and the same `config/python_first.yaml`**. Don't change
    settings halfway through.
-
-### Try it small first (about 30 minutes)
-
-Before the big run, check that everything works and how long one program takes:
-```
-python run_python_first.py --stage seeds --limit 3
-```
-then the other steps. Look in `data/reports_python_first/` for how many programs passed. Then delete the
-`data/processed_python_first` and `data/raw_python_first` folders and do the real run.
 
 ### Doing it alone
 
 ```
-python run_python_first.py --stage all --old-dataset old/train.jsonl old/val.jsonl old/test.jsonl
+python run_python_first.py --stage seeds
+python run_python_first.py --stage evolve
+python run_python_first.py --stage act
+python run_python_first.py --stage rot --splits test
+python run_python_first.py --stage dedup
+python run_python_first.py --stage crosscheck --old-dataset old/train.jsonl old/val.jsonl old/test.jsonl
+python run_python_first.py --stage export
 ```
 If it stops (crash, sleep, no internet, no balance), fix the cause and run the same command again: it
 continues where it stopped, and answers the AI already gave are re-used for free (saved in `data/cache`).
 
 ### Splitting the work between two people
 
-Yes, this makes it faster: each person's computer and API keys work on half of the programs at the same time,
-so two people take roughly half the time. It only helps fully if each person uses **their own API keys** (keys
-have a speed limit per account). Steps 2-4 are split; steps 1 and 5-7 are done once by one person.
-
+Two people take roughly half the time, as long as each uses **their own** DeepSeek key in their own `.env`.
+Steps 2-3 are split; steps 1 and 4-7 are done once by one person.
 We call the two people **Person A** (starts and finishes) and **Person B** (helps in the middle).
 
 **Person A - start**
-1. `python run_python_first.py --stage seeds`
-2. Zip the folder `data/processed_python_first` and send it to Person B.
+1. If you made a trial run before: delete `data/processed_python_first` and `data/reports_python_first`
+   (keep `data/cache`, it holds answers already paid for).
+2. `python run_python_first.py --stage seeds`
+3. Zip the folder `data/processed_python_first` and send it to Person B.
 
 **Person B - get ready**
-1. Get the same code and `config/python_first.yaml` as Person A.
+1. Pull the same code (same `config/python_first.yaml`) as Person A and create your own `.env`.
 2. Unzip Person A's folder so it is at `data/processed_python_first` in your copy of the code
    (the `splits.json` file must be directly inside it).
 
@@ -119,15 +123,10 @@ right away and B later). A types `1/2`, B types `2/2`; the two halves never over
 python run_python_first.py --stage evolve --part 1/2
 python run_python_first.py --stage act    --part 1/2
 ```
-If something stops, run the same line again. `act` is the long one.
+If something stops, run the same line again.
 
-While it runs:
-- Normal use of the computer (browser, documents, chat) is fine. The results are the same; only speed changes.
-- Avoid heavy things (games, video editing, other big programs): every test program must finish within 10
-  seconds, and on an overloaded computer some can run out of time and be counted as failed.
-- Set the computer to **never sleep** (plugged in). Sleep, shutting down or closing the terminal window stops
-  the run; running the same line again continues it.
-- Don't edit or move anything in the `data` folder or the config while it runs.
+**Person B can't come, or A finishes first?** Person A simply runs the `--part 2/2` lines too, and skips the
+merge below. Tell Person B, so the same part is never run twice (that would pay twice for the same work).
 
 **Person B - when done**
 1. Zip your `data/processed_python_first` folder and send it to Person A.
@@ -137,11 +136,46 @@ While it runs:
 2. `python run_python_first.py --stage merge --from from_B/processed_python_first`
    (copies B's finished programs into your folder; nothing of yours is deleted)
 3. ```
+   python run_python_first.py --stage rot --splits test
    python run_python_first.py --stage dedup
    python run_python_first.py --stage crosscheck --old-dataset old/train.jsonl old/val.jsonl old/test.jsonl
    python run_python_first.py --stage export
    ```
-4. The three files are in `data/releases/python_first_translate/`. Upload `train.jsonl`, `val.jsonl` and
-   `test.jsonl` to the Hugging Face dataset used by the notebook.
+4. Upload `train.jsonl`, `val.jsonl` and `test.jsonl` (see below) to the Hugging Face dataset used by the
+   fine-tuning notebook.
 
 Three people? Use `1/3`, `2/3`, `3/3`, and Person A runs `merge` once for each other person's folder.
+
+### While it runs
+
+- **Progress:** the console prints a line like
+  `[act] 37/120 done (31 verified, 6 quarantined) | 24 running | 1h05m so far | about 2h40m left`
+  after every program and every minute. The same line is in `data/reports_python_first/progress_act.txt`.
+  The estimate settles after the first few programs.
+- **Speed:** `runtime.workers: 24` in the config = 24 programs at once (or `--workers N` on the command line).
+  Most of the time is spent waiting for DeepSeek, so this can be more than your CPU cores. If the computer
+  gets slow or you see many "LLM call failed" lines, stop with Ctrl+C and restart with `--workers 12`.
+- **Cost:** check the DeepSeek usage page after the first hour to see what it really costs per program.
+- **Normal computer use** (browser, documents, chat) is fine. Avoid heavy programs (games, video editing):
+  every test program must finish within 10 seconds, and on an overloaded computer some can run out of time.
+- Set the computer to **never sleep** (plugged in). Sleep, shutting down or closing the window stops the run;
+  running the same line again continues it.
+- Don't edit or move anything in the `data` folder or the config while it runs.
+
+### Messages you may see
+
+| Message | Meaning |
+|---|---|
+| `quarantined (python_reference_failed / cobol_failed)` | That program was rejected (the two Pythons disagreed, or no COBOL matched the Python in 6 tries). Normal for some of them; the reason is in `data/processed_python_first/_quarantine/act/<program>/quarantine_reason.json`. |
+| `answer cut off at max_output_tokens` / `empty LLM response; retrying` | The AI got stuck "thinking". Retried automatically; fine unless it happens all the time. |
+| `refused the key ending in ...` | Wrong key or no balance. The run stops; fix `.env` or top up, then run the same line again. |
+| `Python tidied up to pass the style rules` | The Python was fine but too long in places; it was tidied and re-checked. |
+
+### What you get
+
+`data/releases/python_first_translate/`:
+- `train.jsonl`, `val.jsonl`, `test.jsonl`: one line per pair, in the fine-tuning notebook's format
+  (`messages`: the app's stage-2 prompt with the clean COBOL -> the Python).
+- `eval/val/` and `eval/test/`: one folder per program with `clean.cbl`, `rotten.cbl`, `reference.py`,
+  `test_cases.json` and `metadata.json`, ready for running the app on and for `evaluate_results.py`.
+- `summary.json`: counts and sizes.
