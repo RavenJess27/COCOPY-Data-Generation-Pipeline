@@ -55,16 +55,19 @@ llm:
     repair: 0.2
     rot: 0.6
     python_ref: 0.3
-    python_ref_alt: 0.3
+    python_ref_alt: 0.5             # (was: 0.3) a bit more different from version 1
     cobol_from_py: 0.2
   # Which AI does which step. DeepSeek only (Gemini's free tier allows ~20 requests a day, far too few).
   # Two DIFFERENT DeepSeek models write the two Python versions, so a misread spec is still caught.
   # Prices (per 1M tokens, input/output, off-peak = half): deepseek-v4-pro 0.66/1.98, deepseek-flash 0.15/0.60.
   models_by_purpose:
-    python_ref:     {provider: openai, model: deepseek-v4-pro}   # Python version 1 = the training answer
-    python_ref_alt: {provider: openai, model: deepseek-flash}    # Python version 2 (only used to check v1)
-    cobol_from_py:  {provider: openai, model: deepseek-v4-pro}   # COBOL from the Python
-    repair:         {provider: openai, model: deepseek-v4-pro}   # fixing COBOL that failed a test
+    # LOW-BUDGET setup: deepseek-flash everywhere (~4x cheaper than v4-pro; was: v4-pro for these four).
+    # Back to v4-pro for better pass rates if the budget allows.
+    python_ref:     {provider: openai, model: deepseek-flash}    # Python version 1 = the training answer (was: deepseek-v4-pro)
+    python_ref_alt: {provider: openai, model: deepseek-flash, thinking: disabled}   # version 2, no thinking, so it
+                                                                 # works differently from version 1 (was: thinking low)
+    cobol_from_py:  {provider: openai, model: deepseek-flash}    # COBOL from the Python (was: deepseek-v4-pro)
+    repair:         {provider: openai, model: deepseek-flash}    # fixing COBOL that failed a test (was: deepseek-v4-pro)
     fixtures:       {provider: openai, model: deepseek-flash, thinking: disabled}   # simple jobs: no thinking needed
     evolve:         {provider: openai, model: deepseek-flash, thinking: disabled}
     reference:      {provider: openai, model: deepseek-flash, thinking: disabled}
