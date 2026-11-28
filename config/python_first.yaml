@@ -81,7 +81,7 @@ llm:
 # ---------------------------------------------------------------------
 pyseed:
   n_seeds: 450                      # descriptions written by --stage seeds (all go into splits.json)
-  use_first: 300                    # only these many seeds are expanded and verified (new; was: all 450).
+  use_first: 120                    # only these many seeds are expanded and verified (new; was: all 450).
                                     #   ~10.5 specs per seed x ~55% that pass = ~5.5 pairs per seed
                                     #   220 seeds = ~1,200 pairs (~70% train / 15% val / 15% test).
                                     #   Too few at the end? raise it and run evolve + act again: finished work is kept.

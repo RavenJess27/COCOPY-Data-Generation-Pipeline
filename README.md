@@ -59,8 +59,8 @@ Settings: `config/python_first.yaml`. The original dataset and its folders are n
 
 | Step | Command | What happens |
 |---|---|---|
-| 1 | `--stage seeds` | Writes ~450 short program descriptions (20 business topics x 10 kinds of batch task x 3 file shapes) and puts each one in train, val or test. **Run once, by one person.** Only the first `use_first` in the config (now **300**) go through the next steps. |
-| 2 | `--stage evolve` | Makes up to ~12 new descriptions from each one (other business topics, extra rules). |
+| 1 | `--stage seeds` | Writes ~450 short program descriptions (20 business topics x 10 kinds of batch task x 3 file shapes) and puts each one in train (70%), val (15%) or test (15%). **Run once, by one person.** Only the first `use_first` in the config (now **120**) go through the next steps. |
+| 2 | `--stage evolve` | Turns each seed into ~10 different programs (other business topics `b01`-`b04`, extra rules `d01`-`d03`, and both `b01d01`...). |
 | 3 | `--stage act` | The long one. For each description: test inputs are made; two different AIs each write the Python; it is kept only if both give the same results; the tests are checked by breaking the Python on purpose; then the COBOL is written and must give exactly the same results as the Python (up to 6 tries). |
 | (if needed) | `--stage retry`, then `--stage act` again | Puts the programs step 3 rejected back in the queue (e.g. after an update to the pipeline). |
 | 4 | `--stage rot --splits test` | Makes a messy "legacy" version of the **test** programs. Not used for training, but `evaluate_results.py` and full-app tests (legacy COBOL -> stage 1 -> stage 2) need it. Free (no AI calls). |
@@ -68,14 +68,30 @@ Settings: `config/python_first.yaml`. The original dataset and its folders are n
 | 6 | `--stage crosscheck --old-dataset old/train.jsonl old/val.jsonl old/test.jsonl` | Removes anything too similar to our existing dataset, so no model is tested on programs it has seen. |
 | 7 | `--stage export` | Writes `train.jsonl`, `val.jsonl`, `test.jsonl` and `eval/` folders (see "What you get"). |
 
-Rough numbers: about 5 verified pairs per seed, so 300 seeds give roughly 1,200-1,600 pairs. Too few at the end?
-Raise `use_first`, run `evolve` and `act` again (finished work is kept), then steps 4-7 again.
+### How many pairs, and what it costs
+
+- **Programs are not pairs.** `act` *tries* programs; each one that passes every check becomes one pair.
+  The progress line shows both: `[act] 120/490 done (14 quarantined, 106 verified)`.
+- `use_first: 120` = 120 seeds = 60 per person = **~620 programs per person** (~490 train, ~65 val, ~65 test).
+  At ~85% passing that is roughly **800 train pairs** in total plus small val and test sets, about the size of
+  the old dataset.
+- **Cost:** the config uses `deepseek-flash` for every step (the cheapest DeepSeek model). After your first
+  ~100 programs, open the DeepSeek usage page and divide what you spent by your number of verified programs:
+  that is your real cost per pair. DeepSeek is half price off-peak (see their pricing page for the hours).
+- **You don't have to finish.** Every verified program is saved the moment it passes, and `export` uses
+  whatever is finished. When your budget is reached, press Ctrl+C and go to the finish steps.
+- Need more later? Raise `use_first`, run `evolve` and `act` again (finished work is kept), then steps 4-7.
+
+Change `use_first` only in agreement with the other person (both must have the same value). Don't change
+`split: ratios`: the split is fixed once `--stage seeds` has run.
 
 ### Setup (everyone who runs it)
 
 1. Install Docker Desktop and start it. Then, in this folder: `docker build -t cobol-eval-sandbox docker/`
 2. `pip install pyyaml datasets openai pytest`
-3. Create a file called `.env` in this folder with **your own** DeepSeek key (never share or upload it;
+3. Put the old dataset's `train.jsonl`, `val.jsonl`, `test.jsonl` in a folder called `old/` and add `old/` to
+   `.gitignore`, so it is never uploaded. Only Person A needs it, for `crosscheck`.
+4. Create a file called `.env` in this folder with **your own** DeepSeek key (never share or upload it;
    `.env` is already in `.gitignore`):
    ```
    DEEPSEEK_API_KEY=sk-...
@@ -83,7 +99,7 @@ Raise `use_first`, run `evolve` and `act` again (finished work is kept), then st
    This key wins over a key set with `setx` for the CoCoPy app. At start the pipeline prints
    `DEEPSEEK_API_KEY: key ending in ...abcd` - check that it is the account you want to pay.
    (Gemini is not used any more: its free tier allows only ~20 requests a day.)
-4. Everyone must use the **same version of this code and the same `config/python_first.yaml`**. Don't change
+5. Everyone must use the **same version of this code and the same `config/python_first.yaml`**. Don't change
    settings halfway through.
 
 ### Doing it alone
@@ -91,7 +107,9 @@ Raise `use_first`, run `evolve` and `act` again (finished work is kept), then st
 ```
 python run_python_first.py --stage seeds
 python run_python_first.py --stage evolve
-python run_python_first.py --stage act
+python run_python_first.py --stage act --splits test --limit 80
+python run_python_first.py --stage act --splits val --limit 60
+python run_python_first.py --stage act --splits train
 python run_python_first.py --stage rot --splits test
 python run_python_first.py --stage dedup
 python run_python_first.py --stage crosscheck --old-dataset old/train.jsonl old/val.jsonl old/test.jsonl
@@ -121,9 +139,13 @@ We call the two people **Person A** (starts and finishes) and **Person B** (help
 right away and B later). A types `1/2`, B types `2/2`; the two halves never overlap:
 ```
 python run_python_first.py --stage evolve --part 1/2
-python run_python_first.py --stage act    --part 1/2
+python run_python_first.py --stage act --part 1/2 --splits test --limit 40
+python run_python_first.py --stage act --part 1/2 --splits val --limit 30
+python run_python_first.py --stage act --part 1/2 --splits train
 ```
-If something stops, run the same line again.
+Test and val go first on purpose: `act` would otherwise do all train programs first, and if the money runs
+out early there would be no val/test programs. `--limit` caps them (they are only for measuring), so most of
+the budget goes to train. If something stops, run the same line again.
 
 **Person B can't come, or A finishes first?** Person A simply runs the `--part 2/2` lines too, and skips the
 merge below. Tell Person B, so the same part is never run twice (that would pay twice for the same work).
@@ -149,7 +171,7 @@ Three people? Use `1/3`, `2/3`, `3/3`, and Person A runs `merge` once for each o
 ### While it runs
 
 - **Progress:** the console prints a line like
-  `[act] 37/120 done (31 verified, 6 quarantined) | 24 running | 1h05m so far | about 2h40m left`
+  `[act] 37/490 done (6 quarantined, 31 verified) | 24 running | 1h05m so far | about 2h40m left`
   after every program and every minute. The same line is in `data/reports_python_first/progress_act.txt`.
   The estimate settles after the first few programs.
 - **Speed:** `runtime.workers: 24` in the config = 24 programs at once (or `--workers N` on the command line).
