@@ -10,6 +10,7 @@ Usage (config/python_first.yaml; the original pipeline and its data are untouche
     python run_python_first.py --stage evolve           # P1  breadth / depth expansion
     python run_python_first.py --stage act              # P2  Python refs, votes, mutation tests, clean COBOL
     python run_python_first.py --stage retry            # put the programs act rejected back in the queue
+    python run_python_first.py --stage status [--part 1/2]   # counts: verified / rejected / waiting per split
     python run_python_first.py --stage rot --splits test   # optional: messy legacy COBOL for full-app tests
     python run_python_first.py --stage dedup            # cross/intra-split near-duplicate filter
     python run_python_first.py --stage crosscheck --old-dataset ...   # vs the existing CoCoPy dataset
@@ -56,7 +57,7 @@ def _load_dotenv_override(path: Path) -> None:
         print(f"{k}: " + (f"key ending in ...{v[-4:]}" if v else "not set"), flush=True)
 
 
-STAGES = ("all", "seeds", "evolve", "act", "retry", "rot", "merge", "dedup", "crosscheck", "export")
+STAGES = ("all", "seeds", "evolve", "act", "retry", "status", "rot", "merge", "dedup", "crosscheck", "export")
 PER_PART = ("evolve", "act", "rot")            # the stages that may be split between people
 
 
@@ -111,6 +112,74 @@ def _use_first(cfg, n: int) -> str:
         if hasattr(mod, "variant_dirs"):
             mod.variant_dirs = only(mod.variant_dirs)
     return f"first {len(keep)} of {total} seeds (pyseed.use_first)"
+
+
+def status(cfg, part: str | None) -> None:
+    """Counts per split: programs verified, rejected (quarantined), still waiting, seeds not yet evolved."""
+    root = cfg.path("processed_dir")
+    if not (root / "splits.json").exists():
+        raise SystemExit("No splits.json yet: run --stage seeds first.")
+    tasks = read_json(root / "splits.json")["tasks"]
+    ids = sorted(t["task_id"] for t in tasks)
+    split_of = {t["task_id"]: t["split"] for t in tasks}
+    n = int(cfg["pyseed"].get("use_first") or 0)
+    used = set(ids)
+    if n:
+        used = set()
+        for sp in SPLITS:
+            sp_ids = sorted(i for i in ids if split_of[i] == sp)
+            used.update(sp_ids[:max(1, round(n * len(sp_ids) / len(ids)))] if sp_ids else [])
+    if part:
+        k, m = (int(x) for x in part.split("/"))
+        used &= {sid for i, sid in enumerate(ids) if i % m == k - 1}
+    rows = {sp: {"seeds": 0, "not_evolved": 0, "programs": 0, "verified": 0, "waiting": 0, "rejected": 0}
+            for sp in SPLITS}
+    reasons: dict[str, int] = {}
+    for sid in sorted(used):
+        sp = split_of[sid]
+        r = rows[sp]
+        r["seeds"] += 1
+        vdir = root / sp / sid / "variants"
+        variants = [v for v in vdir.iterdir() if v.is_dir()] if vdir.is_dir() else []
+        if not variants:
+            r["not_evolved"] += 1
+        for v in variants:
+            r["programs"] += 1
+            if (v / "act_status.json").exists() and (v / "clean.cbl").exists():
+                r["verified"] += 1
+            else:
+                r["waiting"] += 1
+    qroot = cfg.path("quarantine_dir") / "act"
+    for qd in sorted(qroot.glob("*__*__*")) if qroot.exists() else []:
+        sp, sid, _ = qd.name.split("__", 2)
+        if sid not in used or sp not in rows:
+            continue
+        rows[sp]["rejected"] += 1
+        rows[sp]["programs"] += 1
+        try:
+            why = read_json(qd / "quarantine_reason.json").get("stage", "?")
+        except (OSError, ValueError):
+            why = "?"
+        reasons[why] = reasons.get(why, 0) + 1
+    print(f"\nSeeds in use: {len(used)}" + (f" (part {part})" if part else "") + (f", use_first={n}" if n else ""))
+    print(f"{'split':<7}{'seeds':>7}{'not evolved':>13}{'programs':>10}{'verified':>10}{'rejected':>10}{'waiting':>9}")
+    tot = {k: 0 for k in rows["train"]}
+    for sp in SPLITS:
+        r = rows[sp]
+        print(f"{sp:<7}{r['seeds']:>7}{r['not_evolved']:>13}{r['programs']:>10}{r['verified']:>10}"
+              f"{r['rejected']:>10}{r['waiting']:>9}")
+        for k in tot:
+            tot[k] += r[k]
+    print(f"{'total':<7}{tot['seeds']:>7}{tot['not_evolved']:>13}{tot['programs']:>10}{tot['verified']:>10}"
+          f"{tot['rejected']:>10}{tot['waiting']:>9}")
+    done = tot["verified"] + tot["rejected"]
+    if done:
+        print(f"\npass rate so far: {100 * tot['verified'] / done:.0f}% of finished programs")
+    if reasons:
+        names = {"py_reference": "Python versions disagreed", "py_mutation": "tests too weak",
+                 "cobol_from_python": "COBOL never matched", "py_first_exception": "crashed"}
+        print("rejected because: " + ", ".join(f"{names.get(k, k)}: {v}" for k, v in sorted(reasons.items())))
+    print("waiting = not done yet or stopped by an error; the next --stage act run does them again.")
 
 
 def merge(cfg, src: Path) -> dict:
@@ -205,7 +274,7 @@ def main(argv=None) -> int:
     use_first = int(cfg["pyseed"].get("use_first") or 0)
     if use_first and a.stage in PER_PART + ("all",):
         res["seeds_used"] = _use_first(cfg, use_first)
-    if a.part:
+    if a.part and a.stage != "status":
         if a.stage not in PER_PART:
             raise SystemExit(f"--part only works with --stage {', '.join(PER_PART)} (one at a time). "
                              "seeds, merge, dedup, crosscheck and export are run once, by one person.")
@@ -217,6 +286,9 @@ def main(argv=None) -> int:
         res["evolve"] = stagep0_python_seeds.run_evolve(cfg, splits, a.limit, a.force)
     if run("act"):
         res["act"] = stagep2_python_first.run(cfg, splits, a.limit, a.force)
+    if a.stage == "status":
+        status(cfg, a.part)
+        return 0
     if a.stage == "retry":
         res["retry"] = retry_rejected(cfg)
     if a.stage == "rot":                    # optional, not part of "all": only for full-app tests on test programs

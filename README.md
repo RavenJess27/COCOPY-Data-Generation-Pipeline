@@ -184,6 +184,16 @@ Three people? Use `1/3`, `2/3`, `3/3`, and Person A runs `merge` once for each o
   running the same line again continues it.
 - Don't edit or move anything in the `data` folder or the config while it runs.
 
+### How far along am I?
+
+```
+python run_python_first.py --stage status --part 1/2
+```
+(Person B: `--part 2/2`; after the merge, without `--part` for everything.) It prints, per split, how many
+programs are **verified** (finished pairs), **rejected** (and why), and **waiting** (not done yet, or stopped by
+an error such as a lost connection; the next `--stage act` run does them again automatically). Programs
+rejected for a reason that a pipeline update fixes can be put back with `--stage retry`.
+
 ### Messages you may see
 
 | Message | Meaning |
